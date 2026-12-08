@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import queue
 import threading
 import time
@@ -17,7 +18,14 @@ DEFAULT_FUNCTIONS = [1, 2, 3, 4]
 
 
 def list_serial_ports() -> list[str]:
-    return [port.device for port in serial.tools.list_ports.comports()]
+    return [port.device for port in serial_ports()]
+
+
+def serial_ports():
+    def key(port):
+        description = ' '.join(str(getattr(port, name, '') or '') for name in ('description', 'manufacturer', 'hwid')).upper()
+        return (not any(marker in description for marker in ('MOXA', 'UPORT', 'VID:PID=110A:')), port.device)
+    return sorted(serial.tools.list_ports.comports(), key=key)
 
 
 def calculate_crc(data: bytes | bytearray) -> int:
@@ -93,9 +101,14 @@ def parse_number_list(value: str) -> list[int]:
             start = int(start_text, 0)
             end = int(end_text, 0)
             step = 1 if end >= start else -1
+            if not (0 <= start <= 65535 and 0 <= end <= 65535):
+                raise ValueError('Регистры должны быть в диапазоне 0..65535.')
             numbers.extend(range(start, end + step, step))
         else:
-            numbers.append(int(item, 0))
+            number = int(item, 0)
+            if not 0 <= number <= 65535:
+                raise ValueError('Регистры должны быть в диапазоне 0..65535.')
+            numbers.append(number)
     return sorted(set(numbers))
 
 
@@ -110,6 +123,15 @@ class ScanHit:
     response_hex: str
     is_exception: bool
 
+    @property
+    def value(self) -> int:
+        frame = bytes.fromhex(self.response_hex)
+        if self.is_exception:
+            return frame[2]
+        if self.function_code in (1, 2):
+            return frame[3] & 1
+        return int.from_bytes(frame[3:5], 'big')
+
 
 @dataclasses.dataclass(slots=True)
 class ScanConfig:
@@ -122,6 +144,67 @@ class ScanConfig:
     functions: list[int]
     timeout: float
     request_pause: float = 0.002
+    discovery: bool = False
+    stop_on_first: bool = False
+
+
+def validate_config(config: ScanConfig) -> None:
+    if not config.port or not all((config.baudrates, config.parities, config.stopbits, config.addresses, config.registers, config.functions)):
+        raise ValueError("Не все параметры сканирования заданы.")
+    if not math.isfinite(config.timeout) or not 0.01 <= config.timeout <= 5:
+        raise ValueError("Timeout должен быть от 0.01 до 5 с.")
+    if not all(rate > 0 for rate in config.baudrates):
+        raise ValueError("Некорректная скорость.")
+    if not set(config.parities) <= set(DEFAULT_PARITIES) or not set(config.stopbits) <= set(DEFAULT_STOPBITS):
+        raise ValueError("Некорректный формат UART.")
+    if not all(1 <= addr <= 247 for addr in config.addresses):
+        raise ValueError("Адрес устройства: 1..247.")
+    if not all(0 <= reg <= 65535 for reg in config.registers) or not set(config.functions) <= set(DEFAULT_FUNCTIONS):
+        raise ValueError("Некорректная функция или регистр.")
+
+
+def find_response(data: bytes, request: bytes) -> bytes:
+    address, function = request[:2]
+    count = int.from_bytes(request[4:6], "big")
+    payload_size = (count + 7) // 8 if function in (1, 2) else count * 2
+    pos = 0
+    while pos < len(data):
+        if data[pos:pos + len(request)] == request:
+            pos += len(request)
+            continue
+        if data[pos:pos + 2] == bytes((address, function | 0x80)):
+            candidate = data[pos:pos + 5]
+            if len(candidate) == 5 and valid_crc(candidate):
+                return candidate
+        if data[pos:pos + 3] == bytes((address, function, payload_size)):
+            candidate = data[pos:pos + payload_size + 5]
+            if len(candidate) == payload_size + 5 and valid_crc(candidate):
+                return candidate
+        pos += 1
+    return b""
+
+
+def exchange(ser, request: bytes, timeout: float, stop_event: threading.Event) -> tuple[bytes, bytes]:
+    ser.reset_input_buffer()
+    if ser.write(request) != len(request):
+        raise serial.SerialException("Неполная отправка запроса")
+    ser.flush()
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while not stop_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ser.timeout = min(remaining, 0.02)
+        chunk = ser.read(min(256, max(1, ser.in_waiting)))
+        if chunk:
+            data.extend(chunk)
+            response = find_response(data, request)
+            if response:
+                return response, bytes(data)
+            if len(data) > 1024:
+                del data[:-256]
+    return b"", bytes(data)
 
 
 def scan_modbus(
@@ -129,60 +212,76 @@ def scan_modbus(
     stop_event: threading.Event,
     log: Callable[[str], None],
     on_hit: Callable[[ScanHit], None],
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> None:
-    for baudrate in config.baudrates:
-        for parity in config.parities:
-            for stopbits in config.stopbits:
-                if stop_event.is_set():
-                    log("Сканирование остановлено.")
-                    return
-                log(f"Открываю {config.port}: {baudrate} baud, parity {parity}, stopbits {stopbits}")
-                try:
-                    with serial.Serial(
-                        port=config.port,
-                        baudrate=baudrate,
-                        bytesize=8,
-                        parity=parity,
-                        stopbits=stopbits,
-                        timeout=config.timeout,
-                        write_timeout=config.timeout,
-                    ) as ser:
-                        for address in config.addresses:
-                            if stop_event.is_set():
-                                log("Сканирование остановлено.")
-                                return
-                            for function_code in config.functions:
-                                count = 8 if function_code in (1, 2) else 1
-                                for register in config.registers:
-                                    if stop_event.is_set():
-                                        log("Сканирование остановлено.")
+    validate_config(config)
+    probes = [(function, register) for register in config.registers for function in config.functions]
+    per_profile = len(config.addresses) * len(probes)
+    total = len(config.baudrates) * len(config.parities) * len(config.stopbits) * per_profile
+    done = tx = silent = invalid = valid = port_errors = 0
+
+    def progress():
+        if on_progress:
+            on_progress(done, total)
+
+    try:
+        for baudrate in config.baudrates:
+            for parity in config.parities:
+                for stopbits in config.stopbits:
+                    if stop_event.is_set():
+                        return
+                    bits = 1 + 8 + (parity != "N") + stopbits
+                    gap = max(config.request_pause, 0.00175 if baudrate > 19200 else 3.5 * bits / baudrate)
+                    log(f"{config.port}: {baudrate} / 8{parity}{stopbits}")
+                    profile_start = done
+                    try:
+                        with serial.Serial(
+                            port=config.port, baudrate=baudrate, bytesize=8,
+                            parity=parity, stopbits=stopbits, timeout=config.timeout,
+                            write_timeout=config.timeout, xonxoff=False, rtscts=False, dsrdtr=False,
+                        ) as ser:
+                            for address in config.addresses:
+                                for index, (function, register) in enumerate(probes):
+                                    if stop_event.wait(gap):
                                         return
-                                    request = build_read_request(address, function_code, register, count)
-                                    ser.reset_input_buffer()
-                                    ser.reset_output_buffer()
-                                    ser.write(request)
-                                    ser.flush()
-                                    time.sleep(config.request_pause)
-                                    response = read_response(ser)
-                                    if not response:
-                                        continue
-                                    if response[0] != address:
-                                        continue
-                                    if not valid_crc(response):
-                                        continue
-                                    hit = ScanHit(
-                                        baudrate=baudrate,
-                                        parity=parity,
-                                        stopbits=stopbits,
-                                        address=address,
-                                        function_code=function_code,
-                                        register=register,
-                                        response_hex=response.hex(),
-                                        is_exception=bool(response[1] & 0x80),
-                                    )
-                                    on_hit(hit)
-                except serial.SerialException as exc:
-                    log(f"Ошибка порта {config.port} на {baudrate}/{parity}/{stopbits}: {exc}")
+                                    request = build_read_request(address, function, register, 1)
+                                    response, raw = exchange(ser, request, config.timeout, stop_event)
+                                    if stop_event.is_set():
+                                        return
+                                    tx += 1
+                                    done += 1
+                                    if response:
+                                        valid += 1
+                                        hit = ScanHit(baudrate, parity, stopbits, address, function, register,
+                                                      response.hex(" ").upper(), bool(response[1] & 0x80))
+                                        on_hit(hit)
+                                        if config.stop_on_first:
+                                            progress()
+                                            return
+                                        if config.discovery:
+                                            done += len(probes) - index - 1
+                                            progress()
+                                            break
+                                    elif raw:
+                                        invalid += 1
+                                        if invalid <= 10:
+                                            log(f"Некорректный RX: TX={request.hex(' ')} RX={raw.hex(' ')}")
+                                    else:
+                                        silent += 1
+                                    progress()
+                    except (serial.SerialException, OSError, ValueError) as exc:
+                        port_errors += 1
+                        log(f"Ошибка COM: {exc}")
+                        done = profile_start + per_profile
+                        progress()
+                        if tx == 0:
+                            raise
+    finally:
+        log(f"Итог: TX={tx}; корректных RX={valid}; без ответа={silent}; некорректных RX={invalid}; ошибок COM={port_errors}.")
+        if stop_event.is_set():
+            log("Сканирование остановлено.")
+        elif not valid:
+            log("Проверьте RS-485 2W в драйвере Moxa, полярность Data+/Data-, питание и параметры UART. Отсутствие ответа не доказывает отсутствие платы.")
 
 
 class LogBus:
