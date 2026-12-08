@@ -140,7 +140,9 @@ class ScannerApp(tb.Window):
         results = tb.Labelframe(self, text="Найдено", bootstyle="success")
         results.pack(fill=BOTH, expand=True, padx=12, pady=8)
         columns = ("baud", "parity", "stopbits", "address", "function", "register", "value", "response")
-        self.tree = tb.Treeview(results, columns=columns, show="headings", height=10, bootstyle="success")
+        table = tb.Frame(results)
+        table.pack(fill=BOTH, expand=True, padx=6, pady=6)
+        self.tree = tb.Treeview(table, columns=columns, show="headings", height=10, bootstyle="success")
         headings = {
             "baud": "Baud",
             "parity": "Parity",
@@ -155,12 +157,10 @@ class ScannerApp(tb.Window):
         for column in columns:
             self.tree.heading(column, text=headings[column])
             self.tree.column(column, width=widths[column], anchor="w")
-        table = tb.Frame(results)
-        table.pack(fill=BOTH, expand=True, padx=6, pady=6)
         scroll = tb.Scrollbar(table, orient="vertical", command=self.tree.yview)
         scroll.pack(side=RIGHT, fill="y")
         self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(in_=table, fill=BOTH, expand=True, side=LEFT)
+        self.tree.pack( fill=BOTH, expand=True, side=LEFT)
         self.tree.tag_configure("exception", foreground="#f0ad4e")
         buttons = tb.Frame(results)
         buttons.pack(fill=X, padx=6, pady=(0, 6))
@@ -314,9 +314,11 @@ class ScannerApp(tb.Window):
 
     def _scan_worker(self, config: ScanConfig) -> None:
         last_update = 0.0
+        last_progress = (0, 0)
 
         def progress(done, total):
-            nonlocal last_update
+            nonlocal last_update, last_progress
+            last_progress = (done, total)
             now = time.monotonic()
             if now - last_update >= 0.1 or done == total:
                 self.events.put(("progress", (done, total)))
@@ -328,6 +330,9 @@ class ScannerApp(tb.Window):
             self.log_bus.write(f"Сканирование прервано: {exc}")
         else:
             self.log_bus.write("Сканирование завершено.")
+        finally:
+            if last_progress[1]:
+                self.events.put(("progress", last_progress))
 
     def _on_hit(self, hit: ScanHit) -> None:
         self.events.put(("hit", hit))
