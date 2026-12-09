@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from tkinter import filedialog, messagebox
+from tkinter.scrolledtext import ScrolledText
 
 import ttkbootstrap as tb
 from ttkbootstrap.constants import BOTH, LEFT, RIGHT, X, W
@@ -171,8 +172,7 @@ class ScannerApp(tb.Window):
 
         log_frame = tb.Labelframe(self, text="Журнал", bootstyle="secondary")
         log_frame.pack(fill=BOTH, expand=True, padx=12, pady=(0, 12))
-        from ttkbootstrap.scrolled import ScrolledText
-        self.log_text = ScrolledText(log_frame, height=8, wrap="word", font=("Consolas", 10))
+        self.log_text = ScrolledText(log_frame, height=8, wrap="word", font=("Consolas", 10), background="#222222", foreground="#eeeeee", insertbackground="#eeeeee", relief="flat", borderwidth=0)
         self.log_text.pack(fill=BOTH, expand=True, padx=6, pady=6)
 
     def refresh_ports(self) -> None:
