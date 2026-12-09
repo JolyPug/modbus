@@ -1,8 +1,8 @@
 $ErrorActionPreference = "Stop"
+Set-Location $PSScriptRoot
 
-python -m pip install -r requirements.txt
-python -m pip install pyinstaller
+python -m pip install -r requirements.txt pyinstaller
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-pyinstaller --noconfirm --onefile --windowed --name modbus_scanner "modbus scan\\app.py"
-pyinstaller --noconfirm --onefile --windowed --name serial_tcp_server "server\\app.py"
-pyinstaller --noconfirm --onefile --windowed --name tcp_serial_client "client\\app.py"
+python -m PyInstaller --noconfirm --onefile --windowed --name modbus_scanner "modbus scan/app.py"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
